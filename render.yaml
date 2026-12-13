@@ -1,0 +1,15 @@
+# Render Blueprint：New > Blueprint 連結 GitHub repo 後自動建立此服務。
+# 金鑰 sync: false = 不寫進 repo，部署時在 Render 後台手動輸入。
+services:
+  - type: web
+    name: line-stock-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: LINE_CHANNEL_SECRET
+        sync: false
+      - key: LINE_CHANNEL_ACCESS_TOKEN
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false

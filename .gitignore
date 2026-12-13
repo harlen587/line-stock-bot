@@ -1,0 +1,4 @@
+.env
+__pycache__/
+charts/*.png
+cache/*.json
