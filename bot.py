@@ -994,8 +994,15 @@ def market_brief(session: str = "auto", now: datetime = None) -> str:
     news_pos, news_neg = sentiment_counts(news) if news else (None, None)
     inst_yi = inst["total"] / 1e8 if inst else None
     breadth_date = "" if session == "intra" and index_is_today else day_date
+    # 盤後若全市場廣度仍停在前一交易日（OpenAPI 尚未更新），只顯示並標日期，
+    # 不計入今日評分，避免舊資料拉偏結論；盤前本來就以前一交易日為準，照常計分。
+    score_up, score_down = up, down
+    stale_breadth = (session == "post" and not weekend
+                     and day_date and day_date != today)
+    if stale_breadth:
+        score_up = score_down = None
     score, factors = score_market(
-        index_pct, up, down, inst_yi, news_pos, news_neg,
+        index_pct, score_up, score_down, inst_yi, news_pos, news_neg,
         breadth_date=breadth_date if breadth_date != today else "",
         inst_date=inst["date"] if inst and inst["date"] != today else "")
     verdict = market_verdict(score)
@@ -1023,6 +1030,8 @@ def market_brief(session: str = "auto", now: datetime = None) -> str:
                   if index["prev_close"] else None)
         if session == "intra" and index_is_today:
             when = f"即時 {index['date']} {index['time']}"
+        elif index_is_today and session == "post":
+            when = f"{index['date']} {index['time']} 今日收盤（官方收盤資料待公布）"
         elif index_is_today:
             when = f"{index['date']} {index['time']}（尚未收盤或官方收盤待公布）"
         else:
@@ -1041,11 +1050,14 @@ def market_brief(session: str = "auto", now: datetime = None) -> str:
     if turnover and day_date == today:
         lines.append(f"成交金額：今日總計 {turnover / 1e8:,.0f} 億元（證交所 MI_INDEX）")
     elif turnover:
-        lines.append(f"成交金額：今日盤後公布；前一交易日（{day_date}）總計 "
+        lines.append(f"成交金額：今日全市場資料尚未公布；前一交易日（{day_date}）總計 "
                      f"{turnover / 1e8:,.0f} 億元（證交所 MI_INDEX）")
     elif session == "intra":
         lines.append("成交金額：盤後公布，盤中先看量能變化")
     lines.append(f"市場廣度：{breadth_note}")
+    if stale_breadth:
+        lines.append(f"（今日全市場漲跌家數尚未公布，以上為 {day_date} 資料，"
+                     "未計入今日評分）")
     if inst:
         note = ""
         if session == "intra" and inst["date"] != today:
