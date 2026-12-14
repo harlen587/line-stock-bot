@@ -4,12 +4,14 @@
 LINE 台股查詢機器人（哈尼專用）
 
 功能：對話查詢即時股價、K 線圖（日/週/月/年）、新聞、三大法人累積買賣超，
-以及透明評分的股市分析結論。
+透明評分的個股分析結論，以及依財經新聞、漲跌、法人進出、強勢/弱勢股
+整理的市場分析師盤前/盤中/盤後短評。
 
 資料來源（皆為公開資料，只用真實數據）：
-- 即時報價：台灣證交所 MIS（mis.twse.com.tw），盤中即時、盤後為最後成交價
+- 即時報價/加權指數：台灣證交所 MIS（mis.twse.com.tw），盤中即時、盤後為最後成交價
 - 歷史 OHLC：Yahoo Finance chart API（.TW 上市、.TWO 上櫃）
-- 三大法人：台灣證交所 T86 三大法人買賣超日報（僅上市；上櫃查無時會明說）
+- 三大法人：台灣證交所 T86（個股，僅上市）與 BFI82U（全市場買賣超金額）
+- 全市場日行情/漲跌家數/成交金額：證交所 OpenAPI STOCK_DAY_ALL、MI_INDEX
 - 新聞：Google News RSS（zh-TW）
 
 誠實原則：每則回覆標示資料日期/時間與來源；非交易時段明確標示
@@ -131,12 +133,29 @@ def extract_code(text: str):
     return None, None
 
 
+MARKET_SESSIONS = {"盤前": "pre", "盤中": "intra", "盤後": "post"}
+SESSION_LABEL = {"pre": "盤前", "intra": "盤中", "post": "盤後"}
+
+
 def parse_command(text: str) -> dict:
-    """把自然語言/指令解析成 {action, code, name, period}。"""
+    """把自然語言/指令解析成 {action, code, name, period, session}。"""
     t = (text or "").strip()
     low = t.lower()
     if low in ("help", "說明", "功能", "選單", "menu", "?", "？") or "怎麼用" in t:
         return {"action": "help", "code": None, "name": "", "period": None}
+    # 市場分析師短評：必須在個股解析之前判斷，避免「分析師」被個股分析誤吞
+    compact = re.sub(r"\s+", "", t)
+    m = re.fullmatch(r"(盤前|盤中|盤後)(短評|分析|報告)?", compact)
+    if m:
+        return {"action": "market", "code": None, "name": "", "period": None,
+                "session": MARKET_SESSIONS[m.group(1)]}
+    if compact in ("分析師", "分析師短評", "市場分析", "大盤分析",
+                   "今日短評", "市場短評", "大盤短評"):
+        return {"action": "market", "code": None, "name": "", "period": None,
+                "session": "auto"}
+    if "分析師" in t and not extract_code(t)[0]:
+        return {"action": "market", "code": None, "name": "", "period": None,
+                "session": "auto"}
     code, name = extract_code(t)
     if not code:
         return {"action": "unknown", "code": None, "name": "", "period": None}
@@ -180,8 +199,12 @@ HELP_TEXT = """哈尼，我是台股查詢機器人，這樣跟我說話就可�
 🏦 三大法人累積買賣超（近 5/10/20 日）
 「2330 法人」
 
-🧭 分析結論（指標評分：趨勢/RSI/MACD/量能/法人/新聞）
+🧭 個股分析結論（指標評分：趨勢/RSI/MACD/量能/法人/新聞）
 「2330 分析」或直接丟代號給完整查詢
+
+🗞 分析師市場短評（大盤/漲跌家數/法人進出/強弱勢股/財經新聞）
+「盤前」「盤中」「盤後」指定時段
+「分析師」或「今日短評」依現在時間自動判斷時段
 
 支援代號與名稱，例如 0050、00981A、00992A、00406A、00929、2330 台積電、2317 鴻海、2454 聯發科。
 
@@ -192,8 +215,9 @@ HELP_TEXT = """哈尼，我是台股查詢機器人，這樣跟我說話就可�
 def fetch_quote(code: str) -> dict:
     """證交所 MIS 即時報價；上市 tse_、上櫃 otc_ 依序嘗試。"""
     for ex in ("tse", "otc"):
+        # 注意：MIS 代號大小寫敏感，00981A 的 A 必須大寫，小寫會查無
         url = ("https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
-               f"?ex_ch={ex}_{code.lower()}.tw&json=1&delay=0")
+               f"?ex_ch={ex}_{code}.tw&json=1&delay=0")
         try:
             data = http_get_json(url)
         except Exception:
@@ -210,7 +234,13 @@ def fetch_quote(code: str) -> dict:
             except (TypeError, ValueError):
                 return None
 
-        price = f("z") or f("pz")  # z=最近成交價，pz=試撮/前值
+        # z=最近成交價（盤中常為 "-"，此時用 trade.z 最後一筆成交），pz=試撮/前值
+        trade_z = (m.get("trade") or {}).get("z")
+        try:
+            trade_z = float(trade_z) if trade_z not in (None, "", "-") else None
+        except (TypeError, ValueError):
+            trade_z = None
+        price = f("z") or trade_z or f("pz")
         prev = f("y")
         date_raw = m.get("d") or ""  # YYYYMMDD
         date = (f"{date_raw[:4]}-{date_raw[4:6]}-{date_raw[6:8]}"
@@ -485,6 +515,13 @@ NEG_WORDS = ["下跌", "大跌", "創新低", "賣超", "調降", "衰退", "虧
              "利空", "看壞", "目標價下修", "警示", "違約", "下修"]
 
 
+def sentiment_counts(items: list):
+    """新聞標題關鍵字情緒計數（僅供參考）：回傳 (偏多則數, 偏空則數)。"""
+    pos = sum(any(w in it["title"] for w in POS_WORDS) for it in items)
+    neg = sum(any(w in it["title"] for w in NEG_WORDS) for it in items)
+    return pos, neg
+
+
 def analyze(code: str, name: str) -> str:
     """透明評分分析：每個分項都列出實際數字，缺資料就明說並排除。"""
     rows = fetch_history(code, "1y")
@@ -577,8 +614,7 @@ def analyze(code: str, name: str) -> str:
     # 新聞情緒（關鍵字計數，僅供參考）
     try:
         items = fetch_news(code, name or CODE_TO_NAME.get(code, ""), 10)
-        pos = sum(any(w in it["title"] for w in POS_WORDS) for it in items)
-        neg = sum(any(w in it["title"] for w in NEG_WORDS) for it in items)
+        pos, neg = sentiment_counts(items)
         add(0.5 if pos > neg else -0.5 if neg > pos else 0,
             f"新聞標題情緒：偏多 {pos} 則、偏空 {neg} 則（關鍵字計數，僅供參考）")
     except Exception:
@@ -616,6 +652,438 @@ def analyze(code: str, name: str) -> str:
         "哈尼，你的輪廓是 R2 穩健、T4 超長期：若要調整部位，請先確認風險承受度、投資期間與每月現金流需求，再分批執行，不要單日重壓。",
         DISCLAIMER,
     ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- market analyst brief
+# 觀察清單：哈尼追蹤的六檔 + 常見權值/高股息股（盤中強弱排行與廣度用，明說非全市場）
+WATCHLIST = ["0050", "00981A", "00992A", "00406A", "00929", "2330", "2317",
+             "2454", "0056", "00878", "00919", "2603", "2881", "2882",
+             "2308", "2382", "2412"]
+_market_cache: dict = {}
+
+
+def _cached(key: str, ttl: int, fn):
+    hit = _market_cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    value = fn()
+    _market_cache[key] = (time.time(), value)
+    return value
+
+
+def session_for_time(now: datetime):
+    """依台北時間判斷時段；回傳 (session, 是否週末)。"""
+    if now.weekday() >= 5:
+        return "post", True
+    minutes = now.hour * 60 + now.minute
+    if minutes < 9 * 60:
+        return "pre", False
+    if minutes <= 13 * 60 + 30:
+        return "intra", False
+    return "post", False
+
+
+def _mis_float(m: dict, key: str):
+    v = m.get(key)
+    try:
+        return float(v) if v not in (None, "", "-") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_mis_multi(codes: list) -> list:
+    """MIS 一次抓多檔（含 t00 加權指數）；回傳整理後的 list。"""
+    ex_ch = "|".join(f"tse_{c}.tw" for c in codes)
+    url = (f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
+           f"?ex_ch={ex_ch}&json=1&delay=0")
+    data = http_get_json(url)
+    out = []
+    for m in data.get("msgArray") or []:
+        if not m.get("c"):
+            continue
+        trade_z = (m.get("trade") or {}).get("z")
+        try:
+            trade_z = float(trade_z) if trade_z not in (None, "", "-") else None
+        except (TypeError, ValueError):
+            trade_z = None
+        price = _mis_float(m, "z") or trade_z or _mis_float(m, "pz")
+        prev = _mis_float(m, "y")
+        date_raw = m.get("d") or ""
+        date = (f"{date_raw[:4]}-{date_raw[4:6]}-{date_raw[6:8]}"
+                if len(date_raw) == 8 else date_raw)
+        out.append({
+            "code": m["c"], "name": m.get("n") or CODE_TO_NAME.get(m["c"], ""),
+            "price": price, "prev_close": prev,
+            "open": _mis_float(m, "o"), "high": _mis_float(m, "h"),
+            "low": _mis_float(m, "l"), "date": date, "time": m.get("t") or "",
+            "pct": ((price / prev - 1) * 100 if price and prev else None),
+        })
+    return out
+
+
+def fetch_index_and_watchlist() -> dict:
+    return _cached("mis_watchlist", 45, _fetch_index_and_watchlist)
+
+
+def _fetch_index_and_watchlist() -> dict:
+    rows = fetch_mis_multi(["t00"] + WATCHLIST)
+    index = next((r for r in rows if r["code"] == "t00"), None)
+    watch = [r for r in rows if r["code"] != "t00" and r["pct"] is not None]
+    return {"index": index, "watchlist": watch}
+
+
+def _roc_to_iso(roc: str) -> str:
+    """民國日期 1151211 -> 2026-12-11。"""
+    roc = str(roc).strip()
+    if len(roc) == 7 and roc.isdigit():
+        return f"{int(roc[:3]) + 1911}-{roc[3:5]}-{roc[5:7]}"
+    return roc
+
+
+def fetch_stock_day_all() -> dict:
+    """證交所 OpenAPI 全市場日行情（盤後公布；盤中為前一交易日）。"""
+    def _fetch():
+        rows = http_get_json(
+            "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
+        date = _roc_to_iso(rows[0]["Date"]) if rows else ""
+        return {"date": date, "rows": rows}
+    return _cached("stock_day_all", 600, _fetch)
+
+
+def fetch_index_close_day():
+    """最近已公布交易日的加權指數收盤（OpenAPI MI_INDEX），盤前短評用。"""
+    def _fetch():
+        rows = http_get_json(
+            "https://openapi.twse.com.tw/v1/exchangeReport/MI_INDEX")
+        for r in rows:
+            if r.get("指數") == "發行量加權股價指數":
+                sign = -1 if str(r.get("漲跌", "")).strip() == "-" else 1
+                return {"date": _roc_to_iso(r["日期"]),
+                        "close": float(str(r["收盤指數"]).replace(",", "")),
+                        "change": sign * float(str(r["漲跌點數"]).replace(",", "")),
+                        "pct": float(r["漲跌百分比"])}
+        return None
+    return _cached("index_close_day", 600, _fetch)
+
+
+def rank_day_all(rows: list, n: int = 5):
+    """全市場強/弱勢股：只留 4 碼普通股（排除 ETF/權證/特別股），漲跌幅合理範圍內。"""
+    cand = []
+    for r in rows:
+        code = str(r.get("Code", "")).strip()
+        if not re.fullmatch(r"\d{4}", code) or code.startswith("00"):
+            continue  # 00 開頭為 ETF；6 碼權證、含字母的特別股一併排除
+        try:
+            close = float(r["ClosingPrice"])
+            change = float(r["Change"])
+            volume = float(r.get("TradeVolume") or 0)
+        except (TypeError, ValueError, KeyError):
+            continue
+        prev = close - change
+        if close <= 0 or prev <= 0 or volume <= 0:
+            continue
+        pct = change / prev * 100
+        if abs(pct) > 10.5:
+            continue  # 超出漲跌停幅度多為除權息/特殊情況，避免假排行
+        cand.append({"code": code, "name": r.get("Name", ""), "pct": pct,
+                     "close": close})
+    cand.sort(key=lambda x: x["pct"], reverse=True)
+    return cand[:n], cand[-n:][::-1]
+
+
+def fetch_bfi82u() -> dict:
+    """三大法人買賣超金額（BFI82U，最近一個已公布交易日，單位：元）。"""
+    def _fetch():
+        data = http_get_json(
+            "https://www.twse.com.tw/rwd/zh/fund/BFI82U?type=day&response=json")
+        if data.get("stat") != "OK":
+            raise RuntimeError("BFI82U 查無資料")
+        date_raw = data.get("date", "")
+        date = (f"{date_raw[:4]}-{date_raw[4:6]}-{date_raw[6:8]}"
+                if len(date_raw) == 8 else date_raw)
+
+        def num(s):
+            try:
+                return int(str(s).replace(",", ""))
+            except ValueError:
+                return 0
+
+        vals = {row[0]: num(row[3]) for row in data.get("data", [])}
+        foreign = (vals.get("外資及陸資(不含外資自營商)", 0)
+                   + vals.get("外資自營商", 0))
+        dealer = vals.get("自營商(自行買賣)", 0) + vals.get("自營商(避險)", 0)
+        return {"date": date, "foreign": foreign, "trust": vals.get("投信", 0),
+                "dealer": dealer, "total": vals.get("合計", 0)}
+    return _cached("bfi82u", 600, _fetch)
+
+
+def fetch_mi_index_ms(date_iso: str):
+    """MI_INDEX 漲跌家數（股票）與總成交金額；未公布回 None。"""
+    def _fetch():
+        ymd = date_iso.replace("-", "")
+        data = http_get_json(
+            "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
+            f"?date={ymd}&type=MS&response=json")
+        if data.get("stat") != "OK":
+            return None
+        breadth = turnover = None
+        for table in data.get("tables", []):
+            title = table.get("title") or ""
+            if title == "漲跌證券數合計":
+                vals = {}
+                for row in table.get("data", []):
+                    # 股票欄格式如 "45(4)"（含漲停家數）
+                    m = re.match(r"([\d,]+)", str(row[2]))
+                    vals[row[0]] = int(m.group(1).replace(",", "")) if m else 0
+                breadth = {"up": vals.get("上漲(漲停)", 0),
+                           "down": vals.get("下跌(跌停)", 0),
+                           "flat": vals.get("持平", 0)}
+            if "大盤統計資訊" in title:
+                for row in table.get("data", []):
+                    if str(row[0]).startswith("總計"):
+                        try:
+                            turnover = int(str(row[1]).replace(",", ""))
+                        except ValueError:
+                            turnover = None
+        if breadth is None:
+            return None
+        return {"date": date_iso, "breadth": breadth, "turnover": turnover}
+    return _cached(f"mi_index_{date_iso}", 3600, _fetch)
+
+
+def fetch_market_news(limit: int = 5) -> list:
+    """當日台股要聞：近一日查詢、依發布時間新到舊；不足時放寬查詢。"""
+    for q in ("台股 when:1d", "台股"):
+        query = urllib.parse.quote(q)
+        url = (f"https://news.google.com/rss/search?q={query}"
+               "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant")
+        root = ET.fromstring(http_get(url))
+        items = []
+        for item in root.iter("item"):
+            title = (item.findtext("title") or "").strip()
+            source = (item.findtext("source") or "").strip()
+            if source and title.endswith(f" - {source}"):
+                title = title[: -len(source) - 3]
+            when, stamp = "", 0
+            pub = item.findtext("pubDate")
+            if pub:
+                try:
+                    dt = parsedate_to_datetime(pub).astimezone(TAIPEI)
+                    when, stamp = dt.strftime("%m/%d %H:%M"), dt.timestamp()
+                except Exception:
+                    when = pub
+            items.append({"title": title, "source": source, "time": when,
+                          "_stamp": stamp})
+        items.sort(key=lambda x: x["_stamp"], reverse=True)
+        if len(items) >= 3 or q == "台股":
+            return items[:limit]
+    return []
+
+
+def score_market(index_pct, up, down, inst_total_yi, news_pos, news_neg,
+                 breadth_date="", inst_date=""):
+    """透明評分：回傳 (score, [(points, 說明), ...])，缺資料的因子傳 None 排除。"""
+    factors = []
+
+    def add(points, text):
+        factors.append((points, text))
+
+    if index_pct is not None:
+        pts = (2 if index_pct >= 1 else 1 if index_pct >= 0.3 else
+               -2 if index_pct <= -1 else -1 if index_pct <= -0.3 else 0)
+        add(pts, f"指數 {index_pct:+.2f}%")
+    if up is not None and down is not None and (up + down) > 0:
+        ratio = up / (up + down)
+        pts = (1.5 if ratio >= 0.65 else 0.75 if ratio >= 0.55 else
+               -1.5 if ratio <= 0.35 else -0.75 if ratio <= 0.45 else 0)
+        add(pts, f"漲跌家數 {up}／{down}（上漲占比 {ratio:.0%}"
+                 + (f"，{breadth_date}" if breadth_date else "") + "）")
+    if inst_total_yi is not None:
+        pts = (1.5 if inst_total_yi >= 100 else 0.75 if inst_total_yi > 0 else
+               -1.5 if inst_total_yi <= -100 else -0.75 if inst_total_yi < 0 else 0)
+        add(pts, f"法人合計 {inst_total_yi:+,.0f} 億元"
+                 + (f"（{inst_date}）" if inst_date else ""))
+    if news_pos is not None and news_neg is not None:
+        diff = news_pos - news_neg
+        add(0.5 if diff >= 2 else -0.5 if diff <= -2 else 0,
+            f"新聞情緒 偏多{news_pos}／偏空{news_neg} 則")
+    return sum(p for p, _ in factors), factors
+
+
+def market_verdict(score: float) -> str:
+    if score >= 2.5:
+        return "偏多"
+    if score >= 1:
+        return "中性偏多"
+    if score > -1:
+        return "震盪整理"
+    if score > -2.5:
+        return "中性偏空"
+    return "偏空"
+
+
+def _fmt_yi(yuan) -> str:
+    """元 -> 億元，含買超/賣超措辭。"""
+    if yuan is None:
+        return "查無"
+    yi = yuan / 1e8
+    word = "買超" if yi > 0 else "賣超" if yi < 0 else "持平"
+    return f"{word} {abs(yi):,.1f} 億"
+
+
+def market_brief(session: str = "auto", now: datetime = None) -> str:
+    """分析師盤前/盤中/盤後短評：結論先行、評分透明、數字標日期來源。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    now = now or now_taipei()
+    weekend = False
+    if session == "auto":
+        session, weekend = session_for_time(now)
+    elif now.weekday() >= 5:
+        weekend = True
+    today = now.strftime("%Y-%m-%d")
+
+    def safe(fn):
+        try:
+            return fn()
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_mis = pool.submit(safe, fetch_index_and_watchlist)
+        f_day = pool.submit(safe, fetch_stock_day_all)
+        f_inst = pool.submit(safe, fetch_bfi82u)
+        f_news = pool.submit(safe, lambda: fetch_market_news(5))
+        f_close = pool.submit(safe, fetch_index_close_day)
+        mis, day_all, inst, news, close_day = (
+            f_mis.result(), f_day.result(), f_inst.result(),
+            f_news.result(), f_close.result())
+    index = (mis or {}).get("index")
+    watch = (mis or {}).get("watchlist") or []
+    day_date = (day_all or {}).get("date", "")
+    mi = safe(lambda: fetch_mi_index_ms(day_date)) if day_date else None
+
+    # 指數：盤前用前一交易日官方收盤；盤中用 MIS 即時；盤後今日已公布用官方收盤
+    index_is_today = bool(index and index["date"] == today and not weekend)
+    if session == "pre" and close_day:
+        index_pct = close_day["pct"]
+    elif session == "post" and close_day and close_day["date"] == today:
+        index_pct = close_day["pct"]
+    else:
+        index_pct = index["pct"] if index else (
+            close_day["pct"] if close_day else None)
+    # 廣度與強弱：盤中用觀察清單（明說），盤前/盤後用全市場已公布日
+    if session == "intra" and index_is_today and watch:
+        up = sum(1 for r in watch if r["pct"] > 0)
+        down = sum(1 for r in watch if r["pct"] < 0)
+        breadth_note = f"觀察清單 {len(watch)} 檔中上漲 {up}、下跌 {down}（非全市場；全市場漲跌家數盤後公布）"
+        ranked = sorted(watch, key=lambda r: r["pct"], reverse=True)
+        strong, weak = ranked[:4], ranked[-4:][::-1]
+        rank_note = "觀察清單即時排行（非全市場）"
+    else:
+        breadth = (mi or {}).get("breadth")
+        up = breadth["up"] if breadth else None
+        down = breadth["down"] if breadth else None
+        breadth_note = (f"{day_date} 全市場股票上漲 {up}、下跌 {down}、持平 {breadth['flat']}"
+                        if breadth else "漲跌家數待公布/查無")
+        strong, weak = rank_day_all((day_all or {}).get("rows") or [], 4)
+        rank_note = f"全市場 {day_date} 排行" if day_date else "全市場排行待公布"
+        if session == "post" and day_date and day_date != today:
+            rank_note += "（今日全市場資料尚未公布）"
+    news_pos, news_neg = sentiment_counts(news) if news else (None, None)
+    inst_yi = inst["total"] / 1e8 if inst else None
+    breadth_date = "" if session == "intra" and index_is_today else day_date
+    score, factors = score_market(
+        index_pct, up, down, inst_yi, news_pos, news_neg,
+        breadth_date=breadth_date if breadth_date != today else "",
+        inst_date=inst["date"] if inst and inst["date"] != today else "")
+    verdict = market_verdict(score)
+
+    lines = [f"🗞 分析師{SESSION_LABEL[session]}短評｜{today} {now.strftime('%H:%M')}（台北）"]
+    if weekend:
+        lines.append("（週末休市，以下以最後交易日資料為準）")
+    basis = "前一交易日盤勢" if session == "pre" else "目前盤勢"
+    lines.append(f"結論：{basis}{verdict}（評分 {score:+.2f}，因子如下）")
+    lines.append("評分依據：" + "；".join(
+        f"{'＋' if p > 0 else '－' if p < 0 else '・'}{abs(p):.2f} {t}"
+        for p, t in factors) or "評分依據：資料不足")
+    if session == "pre" and close_day:
+        lines.append(
+            f"大盤：前一交易日（{close_day['date']}）加權指數收 "
+            f"{close_day['close']:,.2f}，{fmt_signed(close_day['change'])} 點"
+            f"（{fmt_signed(close_day['pct'])}%）（證交所 MI_INDEX）")
+    elif session == "post" and close_day and close_day["date"] == today:
+        lines.append(
+            f"大盤：今日加權指數收 {close_day['close']:,.2f}，"
+            f"{fmt_signed(close_day['change'])} 點"
+            f"（{fmt_signed(close_day['pct'])}%）（證交所 MI_INDEX）")
+    elif index and index["price"] is not None:
+        change = (index["price"] - index["prev_close"]
+                  if index["prev_close"] else None)
+        if session == "intra" and index_is_today:
+            when = f"即時 {index['date']} {index['time']}"
+        elif index_is_today:
+            when = f"{index['date']} {index['time']}（尚未收盤或官方收盤待公布）"
+        else:
+            when = f"最後交易日 {index['date']} 收盤"
+        lines.append(
+            f"大盤：加權指數 {index['price']:,.2f}，"
+            f"{fmt_signed(change)} 點（{fmt_signed(index_pct)}%），{when}（證交所 MIS）")
+    elif close_day:
+        lines.append(
+            f"大盤：最後已公布交易日（{close_day['date']}）加權指數收 "
+            f"{close_day['close']:,.2f}（{fmt_signed(close_day['pct'])}%）"
+            "（證交所 MI_INDEX；即時指數連線失敗）")
+    else:
+        lines.append("大盤：指數資料查無（證交所連線失敗），待更新")
+    turnover = (mi or {}).get("turnover")
+    if turnover and day_date == today:
+        lines.append(f"成交金額：今日總計 {turnover / 1e8:,.0f} 億元（證交所 MI_INDEX）")
+    elif turnover:
+        lines.append(f"成交金額：今日盤後公布；前一交易日（{day_date}）總計 "
+                     f"{turnover / 1e8:,.0f} 億元（證交所 MI_INDEX）")
+    elif session == "intra":
+        lines.append("成交金額：盤後公布，盤中先看量能變化")
+    lines.append(f"市場廣度：{breadth_note}")
+    if inst:
+        note = ""
+        if session == "intra" and inst["date"] != today:
+            note = "（今日法人盤後公布，此為前一交易日）"
+        lines.append(
+            f"法人進出（{inst['date']}，證交所 BFI82U）{note}："
+            f"外資{_fmt_yi(inst['foreign'])}、投信{_fmt_yi(inst['trust'])}、"
+            f"自營商{_fmt_yi(inst['dealer'])}、合計{_fmt_yi(inst['total'])}")
+    else:
+        lines.append("法人進出：待公布/查無（證交所 BFI82U）")
+    if strong:
+        lines.append(f"強勢股（{rank_note}）：" + "、".join(
+            f"{r['code']} {r['name']} {r['pct']:+.1f}%" for r in strong))
+        lines.append("弱勢股（相對弱勢）：" + "、".join(
+            f"{r['code']} {r['name']} {r['pct']:+.1f}%" for r in weak)
+            + "（除權息可能造成假跌幅，僅供參考）")
+    else:
+        lines.append("強勢/弱勢股：排行資料待公布/查無")
+    if news:
+        lines.append(f"財經新聞（Google News，情緒為標題關鍵字計數，僅供參考）：")
+        for it in news[:4]:
+            title = it["title"][:30] + ("…" if len(it["title"]) > 30 else "")
+            lines.append(f"・{title}（{it['source']} {it['time']}）")
+    else:
+        lines.append("財經新聞：查無/抓取失敗")
+    if session == "pre":
+        focus = ("觀察重點：開盤先看指數能否站穩前一日收盤與法人動向是否延續，"
+                 "強勢股開高不追、弱勢股未止穩不接。")
+    elif session == "intra":
+        focus = ("觀察重點：看量能是否配合指數方向、強勢股漲幅能否延續、"
+                 "弱勢股是否止跌；盤中波動大，避免情緒追殺。")
+    else:
+        focus = ("觀察重點：明日看法人買賣超是否延續、強勢股能否續強、"
+                 "指數關鍵支撐/壓力是否守住。")
+    lines.append(focus)
+    lines.append("紀律提醒：哈尼你的輪廓是 R2 穩健、T4 超長期、每月現金流約 1.5–2 萬，"
+                 "不因單日漲跌改變長期配置；要調整先確認風險與現金流，分批執行。")
+    lines.append("※ 公開資料整理與指標評分，僅供參考，不構成投資建議；本機器人不下單。")
     return "\n".join(lines)
 
 
@@ -688,9 +1156,16 @@ def handle_text(text: str) -> list:
     action, code, name = cmd["action"], cmd["code"], cmd["name"]
     if action == "help":
         return [text_msg(HELP_TEXT)]
+    if action == "market":
+        try:
+            return [text_msg(market_brief(cmd.get("session", "auto")))]
+        except Exception as exc:  # noqa: BLE001 - 誠實回報，不捏造
+            return [text_msg(f"哈尼，分析師短評暫時產生失敗：{exc}\n"
+                             "可能是資料來源暫時無法連線，請稍後再試。")]
     if action == "unknown":
         return [text_msg("哈尼，我沒找到股票代號或名稱。\n"
-                         "試試「2330」「台積電現在多少錢」「0050 週K」「2330 分析」，或輸入「說明」。")]
+                         "試試「2330」「台積電現在多少錢」「0050 週K」「2330 分析」"
+                         "「盤中」「分析師」，或輸入「說明」。")]
     try:
         if action == "quote":
             return [text_msg(format_quote(fetch_quote(code)))]
@@ -723,6 +1198,7 @@ def handle_text(text: str) -> list:
 
 WELCOME = ("哈尼，歡迎使用台股查詢機器人 📈\n"
            "直接丟代號給我，例如「2330」「0050 週K」「台積電 新聞」「2330 法人」「2330 分析」。\n"
+           "想看市場短評就說「盤前」「盤中」「盤後」或「分析師」。\n"
            "輸入「說明」看完整功能。分析僅供參考，不構成投資建議。")
 
 
@@ -833,7 +1309,14 @@ def demo(code: str):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if args and args[0] == "demo" and len(args) >= 2:
+    if args and args[0] == "brief":
+        session = args[1] if len(args) >= 2 else "auto"
+        session = {"盤前": "pre", "盤中": "intra", "盤後": "post"}.get(session, session)
+        import time as _time
+        _t0 = _time.time()
+        print(market_brief(session))
+        print(f"\n[brief 產生耗時 {_time.time() - _t0:.1f} 秒]")
+    elif args and args[0] == "demo" and len(args) >= 2:
         demo(args[1])
     elif args and args[0] == "chart" and len(args) >= 3:
         p = make_chart(args[1].upper(), CODE_TO_NAME.get(args[1].upper(), ""), args[2])
