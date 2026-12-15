@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-LINE 台股查詢機器人（哈尼專用）
+LINE 股票查詢機器人（哈尼專用）
 
-功能：對話查詢即時股價、K 線圖（日/週/月/年）、新聞、三大法人累積買賣超，
+功能：對話查詢台股、美股、日股、韓股、陸股股價、K 線圖（日/週/月/年）、
+新聞、台股三大法人累積買賣超，
 透明評分的個股分析結論，以及依財經新聞、漲跌、法人進出、強勢/弱勢股
 整理的市場分析師盤前/盤中/盤後短評。
 
 資料來源（皆為公開資料，只用真實數據）：
 - 即時報價/加權指數：台灣證交所 MIS（mis.twse.com.tw），盤中即時、盤後為最後成交價
-- 歷史 OHLC：Yahoo Finance chart API（.TW 上市、.TWO 上櫃）
+- 歷史 OHLC 與海外報價：Yahoo Finance chart API（台股 .TW/.TWO、美股無後綴、
+  日股 .T、韓股 .KS/.KQ、陸股 .SS/.SZ；北交所 .BJ 經實測 Yahoo 不支援，會明說）
 - 三大法人：台灣證交所 T86（個股，僅上市）與 BFI82U（全市場買賣超金額）
 - 全市場日行情/漲跌家數/成交金額：證交所 OpenAPI STOCK_DAY_ALL、MI_INDEX
 - 新聞：Google News RSS（zh-TW）
@@ -133,6 +135,159 @@ def extract_code(text: str):
     return None, None
 
 
+
+# ---------------------------------------------------------------- overseas symbols
+# 消歧原則：台股優先。純數字代號先當台股查，查無才依序嘗試海外並標明市場；
+# 海外最可靠的查法是帶市場前綴（美股/日股/韓股/陸股）、Yahoo 後綴
+# （.T/.KS/.KQ/.SS/.SZ）或公司名稱。美股字母代號（AAPL）與台股不衝突，可直接查。
+MARKET_LABEL = {"TW": "台股", "US": "美股", "JP": "日股", "KR": "韓股", "CN": "陸股"}
+MARKET_CURRENCY = {"TW": "TWD", "US": "USD", "JP": "JPY", "KR": "KRW", "CN": "CNY"}
+
+# 名稱 -> (市場, 顯示代號, Yahoo symbol 或候選 list, 中文名)
+OVERSEAS_NAMES = {
+    "蘋果": ("US", "AAPL", "AAPL", "蘋果"), "微軟": ("US", "MSFT", "MSFT", "微軟"),
+    "輝達": ("US", "NVDA", "NVDA", "輝達"), "英偉達": ("US", "NVDA", "NVDA", "輝達"),
+    "特斯拉": ("US", "TSLA", "TSLA", "特斯拉"), "亞馬遜": ("US", "AMZN", "AMZN", "亞馬遜"),
+    "谷歌": ("US", "GOOGL", "GOOGL", "谷歌"), "臉書": ("US", "META", "META", "Meta"),
+    "波克夏": ("US", "BRK.B", "BRK-B", "波克夏"), "超微": ("US", "AMD", "AMD", "超微"),
+    "博通": ("US", "AVGO", "AVGO", "博通"), "奈飛": ("US", "NFLX", "NFLX", "Netflix"),
+    "迪士尼": ("US", "DIS", "DIS", "迪士尼"), "摩根大通": ("US", "JPM", "JPM", "摩根大通"),
+    "台積電ADR": ("US", "TSM", "TSM", "台積電 ADR"),
+    "豐田": ("JP", "7203", "7203.T", "豐田"), "トヨタ": ("JP", "7203", "7203.T", "豐田"),
+    "索尼": ("JP", "6758", "6758.T", "索尼"), "ソニー": ("JP", "6758", "6758.T", "索尼"),
+    "任天堂": ("JP", "7974", "7974.T", "任天堂"), "軟銀": ("JP", "9984", "9984.T", "軟銀"),
+    "本田": ("JP", "7267", "7267.T", "本田"), "日立": ("JP", "6501", "6501.T", "日立"),
+    "優衣庫": ("JP", "9983", "9983.T", "迅銷（優衣庫）"),
+    "三星電子": ("KR", "005930", ["005930.KS", "005930.KQ"], "三星電子"),
+    "SK海力士": ("KR", "000660", ["000660.KS", "000660.KQ"], "SK海力士"),
+    "海力士": ("KR", "000660", ["000660.KS", "000660.KQ"], "SK海力士"),
+    "現代汽車": ("KR", "005380", ["005380.KS", "005380.KQ"], "現代汽車"),
+    "貴州茅台": ("CN", "600519", "600519.SS", "貴州茅台"),
+    "茅台": ("CN", "600519", "600519.SS", "貴州茅台"),
+    "平安銀行": ("CN", "000001", "000001.SZ", "平安銀行"),
+    "寧德時代": ("CN", "300750", "300750.SZ", "寧德時代"),
+    "比亞迪": ("CN", "002594", "002594.SZ", "比亞迪"),
+    "中芯國際": ("CN", "688981", "688981.SS", "中芯國際"),
+    "工商銀行": ("CN", "601398", "601398.SS", "工商銀行"),
+    "招商銀行": ("CN", "600036", "600036.SS", "招商銀行"),
+    "中國平安": ("CN", "601318", "601318.SS", "中國平安"),
+    "五糧液": ("CN", "000858", "000858.SZ", "五糧液"),
+    "京東方": ("CN", "000725", "000725.SZ", "京東方"),
+}
+KNOWN_US_TICKERS = {"AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "GOOG", "META",
+                    "AMD", "AVGO", "NFLX", "DIS", "JPM", "TSM", "SPY", "QQQ", "VOO",
+                    "BRK", "INTC", "MU", "ARM", "PLTR", "COIN", "MSTR"}
+
+
+def _sym(market, code, symbol, name="", fallbacks=None):
+    symbols = symbol if isinstance(symbol, list) else [symbol]
+    return {"market": market, "code": code, "symbols": symbols,
+            "name": name, "fallbacks": fallbacks or []}
+
+
+def cn_suffix(code: str):
+    """陸股 6 碼依開頭判斷交易所後綴；北交所回 .BJ（Yahoo 實測不支援）。"""
+    if code[:3] in ("600", "601", "603", "605", "688", "689", "900"):
+        return ".SS"   # 上交所（含科創板 688）
+    if code[:3] in ("000", "001", "002", "003", "200", "300", "301"):
+        return ".SZ"   # 深交所（含創業板 300）
+    if code.startswith(("4", "8")) or code.startswith("920"):
+        return ".BJ"   # 北交所
+    return None
+
+
+def overseas_fallbacks(code: str) -> list:
+    """純數字代號台股查無時，依序嘗試的海外候選（標明市場）。"""
+    out = []
+    if re.fullmatch(r"\d{4}", code):
+        out.append(_sym("JP", code, f"{code}.T"))
+    elif re.fullmatch(r"\d{6}", code):
+        suffix = cn_suffix(code)
+        if suffix and suffix != ".BJ":
+            out.append(_sym("CN", code, code + suffix))
+        if suffix == ".BJ":
+            out.append(_sym("CN", code, code + ".BJ"))
+        out.append(_sym("KR", code, [f"{code}.KS", f"{code}.KQ"]))
+    return out
+
+
+_SUFFIX_MARKET = {"TW": "TW", "TWO": "TW", "T": "JP", "KS": "KR", "KQ": "KR",
+                  "SS": "CN", "SZ": "CN", "BJ": "CN"}
+_MARKET_PREFIX = [("美股", "US"), ("美國", "US"), ("日股", "JP"), ("日本", "JP"),
+                  ("韓股", "KR"), ("韓國", "KR"), ("陸股", "CN"), ("A股", "CN"),
+                  ("中國", "CN"), ("大陸", "CN"), ("台股", "TW"), ("台灣", "TW")]
+
+
+def parse_symbol(text: str):
+    """解析標的：回傳 {market, code, symbols, name, fallbacks} 或 None。"""
+    t = text or ""
+    # 1) 明確 Yahoo 後綴：7203.T / 005930.KS / 600519.SS / 000001.SZ / 2330.TW
+    m = re.search(r"(?<![A-Za-z0-9])([A-Za-z0-9]{1,10})\.(TW|TWO|T|KS|KQ|SS|SZ|BJ)(?![A-Za-z])", t)
+    if m:
+        base, suffix = m.group(1).upper(), m.group(2)
+        market = _SUFFIX_MARKET[suffix]
+        name = CODE_TO_NAME.get(base, "") if market == "TW" else ""
+        return _sym(market, base, f"{base}.{suffix}", name)
+    # 2) 美股含點/斜線代號：BRK.B / BRK/B -> Yahoo BRK-B
+    m = re.search(r"(?<![A-Za-z])([A-Za-z]{1,5})[./]([A-Za-z])(?![A-Za-z])", t)
+    if m:
+        disp = f"{m.group(1).upper()}.{m.group(2).upper()}"
+        return _sym("US", disp, disp.replace(".", "-"))
+    # 3) 市場前綴：美股 NVDA / 日股 7203 / 韓股三星電子 / 陸股茅台 / 陸股 600519
+    for word, market in _MARKET_PREFIX:
+        if word not in t:
+            continue
+        rest = t.replace(word, " ")
+        for name in sorted(OVERSEAS_NAMES, key=len, reverse=True):
+            if OVERSEAS_NAMES[name][0] == market and name in rest:
+                mk, code, symbol, zh = OVERSEAS_NAMES[name]
+                return _sym(mk, code, symbol, zh)
+        if market == "US":
+            m = re.search(r"(?<![A-Za-z])([A-Za-z]{1,5})(?![A-Za-z])", rest)
+            if m and m.group(1).upper() not in ("K",):
+                code = m.group(1).upper()
+                return _sym("US", code, code)
+        elif market == "JP":
+            m = re.search(r"(?<!\d)(\d{4,5})(?!\d)", rest)
+            if m:
+                return _sym("JP", m.group(1), f"{m.group(1)}.T")
+        elif market == "KR":
+            m = re.search(r"(?<!\d)(\d{6})(?!\d)", rest)
+            if m:
+                code = m.group(1)
+                return _sym("KR", code, [f"{code}.KS", f"{code}.KQ"])
+        elif market == "CN":
+            m = re.search(r"(?<!\d)(\d{6})(?!\d)", rest)
+            if m:
+                code = m.group(1)
+                suffix = cn_suffix(code) or ".SS"
+                return _sym("CN", code, code + suffix)
+        else:  # TW 前綴：照台股解析
+            code, name = extract_code(rest)
+            if code:
+                return _sym("TW", code, [f"{code}.TW", f"{code}.TWO"], name)
+        break
+    # 4) 海外公司名稱（蘋果股價 / 豐田 / 三星電子 / 茅台）
+    for name in sorted(OVERSEAS_NAMES, key=len, reverse=True):
+        if name in t:
+            mk, code, symbol, zh = OVERSEAS_NAMES[name]
+            return _sym(mk, code, symbol, zh)
+    # 5) 台股名稱/代號（既有行為優先）；純數字附海外 fallback
+    code, name = extract_code(t)
+    if code:
+        # 已知台股名稱/代號不 fallback，避免台股來源暫時失敗時誤查海外同號股
+        return _sym("TW", code, [f"{code}.TW", f"{code}.TWO"], name,
+                    fallbacks=[] if name else overseas_fallbacks(code))
+    # 6) 美股字母代號：大寫 token，或已知代號小寫（AAPL / nvda 日K）
+    for tok in re.findall(r"(?<![A-Za-z])([A-Za-z]{1,5})(?![A-Za-z])", t):
+        if tok.upper() == "K":
+            continue
+        if tok.isupper() or tok.upper() in KNOWN_US_TICKERS:
+            code = tok.upper()
+            return _sym("US", code, code)
+    return None
+
+
 MARKET_SESSIONS = {"盤前": "pre", "盤中": "intra", "盤後": "post"}
 SESSION_LABEL = {"pre": "盤前", "intra": "盤中", "post": "盤後"}
 
@@ -153,12 +308,13 @@ def parse_command(text: str) -> dict:
                    "今日短評", "市場短評", "大盤短評"):
         return {"action": "market", "code": None, "name": "", "period": None,
                 "session": "auto"}
-    if "分析師" in t and not extract_code(t)[0]:
+    if "分析師" in t and not parse_symbol(t):
         return {"action": "market", "code": None, "name": "", "period": None,
                 "session": "auto"}
-    code, name = extract_code(t)
-    if not code:
+    sym = parse_symbol(t)
+    if not sym:
         return {"action": "unknown", "code": None, "name": "", "period": None}
+    code, name = sym["code"], sym["name"]
 
     period = None
     if re.search(r"年\s*[kK線]|年線", t):
@@ -172,20 +328,20 @@ def parse_command(text: str) -> dict:
     elif re.search(r"[kK]\s*線|走勢圖|線圖", t):
         period = "day"
     if period:
-        return {"action": "chart", "code": code, "name": name, "period": period}
+        return {"action": "chart", "code": code, "name": name, "period": period, "sym": sym}
     if "新聞" in t or "消息" in t:
-        return {"action": "news", "code": code, "name": name, "period": None}
+        return {"action": "news", "code": code, "name": name, "period": None, "sym": sym}
     if "法人" in t or "籌碼" in t or "外資" in t or "投信" in t:
-        return {"action": "institutional", "code": code, "name": name, "period": None}
+        return {"action": "institutional", "code": code, "name": name, "period": None, "sym": sym}
     if any(k in t for k in ("分析", "結論", "怎麼看", "看法", "評估", "多空")):
-        return {"action": "analysis", "code": code, "name": name, "period": None}
+        return {"action": "analysis", "code": code, "name": name, "period": None, "sym": sym}
     if any(k in t for k in ("多少錢", "股價", "報價", "現在", "即時", "價格", "多少", "幾元")):
-        return {"action": "quote", "code": code, "name": name, "period": None}
+        return {"action": "quote", "code": code, "name": name, "period": None, "sym": sym}
     # 只丟代號/名稱，或其他問法 -> 完整查詢（報價 + 分析結論）
-    return {"action": "full", "code": code, "name": name, "period": None}
+    return {"action": "full", "code": code, "name": name, "period": None, "sym": sym}
 
 
-HELP_TEXT = """哈尼，我是台股查詢機器人，這樣跟我說話就可以：
+HELP_TEXT = """哈尼，我是股票查詢機器人（台股＋美股/日股/韓股/陸股），這樣跟我說話就可以：
 
 📈 即時股價
 「2330」或「台積電現在多少錢」
@@ -208,7 +364,16 @@ HELP_TEXT = """哈尼，我是台股查詢機器人，這樣跟我說話就可�
 
 支援代號與名稱，例如 0050、00981A、00992A、00406A、00929、2330 台積電、2317 鴻海、2454 聯發科。
 
-※ 資料來自證交所 MIS、Yahoo Finance、證交所 T86、Google News；非交易時段顯示最後交易日資料並會標示。分析僅供參考，不構成投資建議，我不下單。"""
+🌏 海外股價（美股/日股/韓股/陸股，含各交易所）
+「AAPL」「蘋果股價」「美股 NVDA」「BRK.B」（NYSE/NASDAQ/AMEX 等）
+「日股 7203」「7203.T」「豐田」（東京證交所等）
+「韓股 005930」「005930.KS」「三星電子」（KOSPI/KOSDAQ）
+「陸股 600519」「600519.SS」「茅台」「000001.SZ」（上交所/深交所；北交所 Yahoo 不支援，會明說）
+海外也可查 K 線/新聞/分析：「NVDA 日K」「7203.T 分析」「蘋果 新聞」；法人僅台股。
+⚠️ 純數字代號台股優先（2330 仍是台積電）；台股查無才試海外並標明市場。
+要查海外數字代號，請加前綴或後綴才不會混淆，例如「日股 7203」「韓股 005930」「陸股 600519」。
+
+※ 資料來自證交所 MIS、Yahoo Finance、證交所 T86、Google News；非交易時段顯示最後交易日資料並會標示，海外行情可能延遲。分析僅供參考，不構成投資建議，我不下單。"""
 
 
 # ---------------------------------------------------------------- quote (TWSE MIS)
@@ -241,6 +406,8 @@ def fetch_quote(code: str) -> dict:
         except (TypeError, ValueError):
             trade_z = None
         price = f("z") or trade_z or f("pz")
+        if price is None and not (m.get("n") or "").strip():
+            continue  # MIS 對查無代號回空欄位列，視為查無（觸發海外 fallback）
         prev = f("y")
         date_raw = m.get("d") or ""  # YYYYMMDD
         date = (f"{date_raw[:4]}-{date_raw[4:6]}-{date_raw[6:8]}"
@@ -284,22 +451,104 @@ def format_quote(q: dict) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- overseas quote (Yahoo)
+_EXCHANGE_ZH = {
+    "NasdaqGS": "NASDAQ", "NasdaqGM": "NASDAQ", "NasdaqCM": "NASDAQ",
+    "NYSE": "NYSE（紐約證交所）", "NYSEArca": "NYSE Arca", "AMEX": "AMEX",
+    "Tokyo": "東京證交所", "KSE": "韓國交易所 KOSPI", "KOSDAQ": "KOSDAQ",
+    "Shanghai": "上海證交所", "Shenzhen": "深圳證交所", "Taiwan": "台灣證交所",
+}
+
+
+def fetch_yahoo_chart(symbol: str, range_: str = "1d") -> dict:
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/"
+           f"{urllib.parse.quote(symbol)}?range={range_}&interval=1d")
+    data = http_get_json(url)
+    result = (data.get("chart") or {}).get("result")
+    if not result:
+        err = ((data.get("chart") or {}).get("error") or {}).get("description", "")
+        raise RuntimeError(f"Yahoo Finance 查無 {symbol}（{err or '無資料'}）")
+    return result[0]
+
+
+def fetch_overseas_quote(sym: dict) -> dict:
+    """海外報價（Yahoo chart meta）；KR 依序試 .KS/.KQ。"""
+    last_err = None
+    for symbol in sym["symbols"]:
+        try:
+            result = fetch_yahoo_chart(symbol, "1d")
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            continue
+        meta = result.get("meta") or {}
+        quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+        opens = [x for x in (quote.get("open") or []) if x is not None]
+        ts = meta.get("regularMarketTime")
+        when = (datetime.fromtimestamp(ts, TAIPEI) if ts else None)
+        full_ex = meta.get("fullExchangeName") or meta.get("exchangeName") or ""
+        return {
+            "market": sym["market"], "code": sym["code"], "symbol": symbol,
+            "name": sym["name"] or meta.get("longName") or meta.get("shortName") or "",
+            "exchange": _EXCHANGE_ZH.get(full_ex, full_ex),
+            "currency": meta.get("currency") or MARKET_CURRENCY.get(sym["market"], ""),
+            "price": meta.get("regularMarketPrice"),
+            "prev_close": meta.get("chartPreviousClose") or meta.get("previousClose"),
+            "open": opens[-1] if opens else None,
+            "high": meta.get("regularMarketDayHigh"),
+            "low": meta.get("regularMarketDayLow"),
+            "volume": meta.get("regularMarketVolume"),
+            "time_taipei": when,
+            "source": "Yahoo Finance",
+        }
+    if any(x.endswith(".BJ") for x in sym["symbols"]):
+        raise RuntimeError(
+            f"{sym['code']} 為北京證交所（北交所）代號，Yahoo Finance 經實測"
+            "不支援北交所（.BJ）報價，目前查不到；請改查上交所/深交所標的，"
+            "或至北交所官網查詢。")
+    raise RuntimeError(f"查無 {MARKET_LABEL.get(sym['market'], '')} {sym['code']} 的報價"
+                       f"（{last_err}）")
+
+
+def format_overseas_quote(q: dict) -> str:
+    change = (q["price"] - q["prev_close"]
+              if q["price"] is not None and q["prev_close"] else None)
+    pct = (change / q["prev_close"] * 100
+           if change is not None and q["prev_close"] else None)
+    arrow = "▲" if (change or 0) > 0 else ("▼" if (change or 0) < 0 else "－")
+    when = (q["time_taipei"].strftime("%Y-%m-%d %H:%M") + "（台北時間）"
+            if q["time_taipei"] else "查無")
+    vol = f"{q['volume']:,.0f} 股" if q["volume"] is not None else "查無"
+    lines = [
+        f"📈 {q['code']} {q['name']}（{MARKET_LABEL.get(q['market'], '')}・{q['exchange']}）",
+        f"最新價 {fmt_num(q['price'])} {q['currency']} {arrow} "
+        f"{fmt_signed(change)}（{fmt_signed(pct)}%）",
+        f"開 {fmt_num(q['open'])}｜高 {fmt_num(q['high'])}｜低 {fmt_num(q['low'])}"
+        f"｜昨收 {fmt_num(q['prev_close'])}",
+        f"成交量 {vol}",
+        f"資料時間：{when}；幣別 {q['currency']}",
+        f"來源：{q['source']}（海外行情可能延遲，休市時為最後交易日資料，"
+        "請以交易所公告為準）",
+    ]
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------- history (Yahoo)
-def fetch_history(code: str, range_: str = "1y") -> list:
-    """日線 OHLCV list[{date,open,high,low,close,volume}]，.TW 後 .TWO。"""
-    key = (code, range_)
+def fetch_history_symbol(sym: dict, range_: str = "1y") -> list:
+    """任一市場日線 OHLCV（Yahoo）；日期以交易所時區換算。"""
+    key = (tuple(sym["symbols"]), range_)
     cached = _history_cache.get(key)
     if cached and time.time() - cached[0] < 600:
         return cached[1]
-    for suffix in (".TW", ".TWO"):
-        url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{code}{suffix}"
-               f"?range={range_}&interval=1d")
+    last_err = None
+    for symbol in sym["symbols"]:
         try:
-            data = http_get_json(url)
-            result = data["chart"]["result"][0]
+            result = fetch_yahoo_chart(symbol, range_)
             ts = result["timestamp"]
             quote = result["indicators"]["quote"][0]
-        except Exception:
+            offset = (result.get("meta") or {}).get("gmtoffset")
+            tz = timezone(timedelta(seconds=offset)) if offset is not None else TAIPEI
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
             continue
         rows = []
         for i, t in enumerate(ts):
@@ -307,13 +556,21 @@ def fetch_history(code: str, range_: str = "1y") -> list:
                              quote["close"][i], quote["volume"][i])
             if None in (o, h, l, c):
                 continue
-            d = datetime.fromtimestamp(t, TAIPEI).date()
+            d = datetime.fromtimestamp(t, tz).date()
             rows.append({"date": d, "open": o, "high": h, "low": l,
                          "close": c, "volume": v or 0})
         if rows:
             _history_cache[key] = (time.time(), rows)
             return rows
-    raise RuntimeError(f"查無 {code} 的歷史行情（Yahoo Finance 無此代號）")
+    if any(x.endswith(".BJ") for x in sym["symbols"]):
+        raise RuntimeError("北京證交所（北交所）標的 Yahoo Finance 經實測不支援，查無歷史行情")
+    raise RuntimeError(f"查無 {sym['code']} 的歷史行情（{last_err}）")
+
+
+def fetch_history(code: str, range_: str = "1y") -> list:
+    """台股日線 OHLCV，.TW 後 .TWO（既有介面保留）。"""
+    return fetch_history_symbol(
+        _sym("TW", code, [f"{code}.TW", f"{code}.TWO"]), range_)
 
 
 def resample(rows: list, period: str) -> list:
@@ -522,9 +779,10 @@ def sentiment_counts(items: list):
     return pos, neg
 
 
-def analyze(code: str, name: str) -> str:
+def analyze(code: str, name: str, sym: dict = None) -> str:
     """透明評分分析：每個分項都列出實際數字，缺資料就明說並排除。"""
-    rows = fetch_history(code, "1y")
+    sym = sym or _sym("TW", code, [f"{code}.TW", f"{code}.TWO"], name)
+    rows = fetch_history_symbol(sym, "1y")
     closes = [r["close"] for r in rows]
     volumes = [r["volume"] for r in rows]
     last, last_date = closes[-1], rows[-1]["date"]
@@ -595,11 +853,14 @@ def analyze(code: str, name: str) -> str:
             risks.append("下跌帶量，賣壓未止穩前不宜急著承接")
         else:
             add(0, f"量比 {vol_ratio:.2f}，量能中性")
-    # 法人
-    try:
-        inst = fetch_institutional(code, 20)
-    except Exception:
-        inst = {"found": False}
+    # 法人（僅台股；海外明說不適用並排除評分）
+    if sym["market"] != "TW":
+        inst = {"found": False, "overseas": True}
+    else:
+        try:
+            inst = fetch_institutional(code, 20)
+        except Exception:
+            inst = {"found": False}
     if inst.get("found"):
         s20, s5 = inst["sums"][20], inst["sums"][5]
         add(1 if s20["total"] > 0 else -1,
@@ -609,6 +870,8 @@ def analyze(code: str, name: str) -> str:
             f"法人近{s5['count']}日合計 {fmt_shares(s5['total'])}")
         if s20["total"] < 0:
             risks.append("法人近20日累積賣超，籌碼面逆風")
+    elif inst.get("overseas"):
+        reasons.append("・三大法人為台股資料，海外股不適用，排除評分")
     else:
         reasons.append("・法人資料查無（可能為上櫃股），排除評分")
     # 新聞情緒（關鍵字計數，僅供參考）
@@ -641,8 +904,9 @@ def analyze(code: str, name: str) -> str:
         risks.append("目前指標未見明顯過熱或破線訊號，但仍須留意大盤與消息面變化")
 
     lines = [
-        f"🧭 {code} {name} 分析結論：{verdict}（評分 {score:+.1f}）",
-        f"資料日期：{last_date} 收盤 {fmt_num(last)}（Yahoo Finance 日線；法人/新聞日期見下）",
+        f"🧭 {code} {name}（{MARKET_LABEL.get(sym['market'], '')}）分析結論：{verdict}（評分 {score:+.1f}）",
+        f"資料日期：{last_date} 收盤 {fmt_num(last)} {MARKET_CURRENCY.get(sym['market'], '')}"
+        "（Yahoo Finance 日線，可能延遲；法人/新聞日期見下）",
         "評分依據（透明列出，可自行核對）：",
         *reasons,
         f"觀察價位：支撐約 {fmt_num(support)}（近20日低點）"
@@ -1100,7 +1364,8 @@ def market_brief(session: str = "auto", now: datetime = None) -> str:
 
 
 # ---------------------------------------------------------------- chart (matplotlib)
-def make_chart(code: str, name: str, period: str) -> Path:
+def make_chart(code: str, name: str, period: str, sym: dict = None) -> Path:
+    sym = sym or _sym("TW", code, [f"{code}.TW", f"{code}.TWO"], name)
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.font_manager as fm
@@ -1120,7 +1385,7 @@ def make_chart(code: str, name: str, period: str) -> Path:
             plt.rcParams["font.family"] = sorted(cjk)[0]
     plt.rcParams["axes.unicode_minus"] = False
 
-    rows = resample(fetch_history(code, PERIOD_RANGE[period]), period)
+    rows = resample(fetch_history_symbol(sym, PERIOD_RANGE[period]), period)
     closes = [r["close"] for r in rows]
     fig, (ax, axv) = plt.subplots(2, 1, figsize=(10, 6), sharex=True,
                                   gridspec_kw={"height_ratios": [3, 1], "hspace": 0.05})
@@ -1131,7 +1396,8 @@ def make_chart(code: str, name: str, period: str) -> Path:
         bottom, height = min(r["open"], r["close"]), abs(r["close"] - r["open"]) or 0.01
         ax.add_patch(Rectangle((i - 0.35, bottom), 0.7, height,
                                facecolor=color, edgecolor=color))
-        axv.bar(i, r["volume"] / 1000, color=color, width=0.7)  # 張
+        axv.bar(i, r["volume"] / 1000 if sym["market"] == "TW" else r["volume"],
+                color=color, width=0.7)  # 台股張、海外股
     for n, style in ((5, "-"), (20, "-"), (60, "--")):
         if len(closes) >= n:
             ma = [None] * (n - 1) + [sum(closes[i - n + 1:i + 1]) / n
@@ -1140,18 +1406,19 @@ def make_chart(code: str, name: str, period: str) -> Path:
     ax.legend(loc="upper left", fontsize=8, framealpha=0.8)
     ax.grid(alpha=0.25)
     axv.grid(alpha=0.25)
-    axv.set_ylabel("量（張）", fontsize=9)
+    axv.set_ylabel("量（張）" if sym["market"] == "TW" else "量（股）", fontsize=9)
     step = max(1, len(rows) // 8)
     ticks = list(range(0, len(rows), step))
     axv.set_xticks(ticks)
     fmt = "%Y" if period == "year" else "%Y/%m" if period in ("month", "week") else "%m/%d"
     axv.set_xticklabels([rows[i]["date"].strftime(fmt) for i in ticks], fontsize=8)
     last = rows[-1]
-    ax.set_title(f"{code} {name} {PERIOD_LABEL[period]}線"
+    ax.set_title(f"{code} {name}（{MARKET_LABEL.get(sym['market'], '')}）{PERIOD_LABEL[period]}線"
                  f"（{rows[0]['date']}～{last['date']}，收盤 {fmt_num(last['close'])}）"
                  "\n資料來源：Yahoo Finance 日線彙整", fontsize=11)
     CHART_DIR.mkdir(parents=True, exist_ok=True)
-    out = CHART_DIR / f"{code}_{period}_{last['date'].strftime('%Y%m%d')}.png"
+    safe_code = re.sub(r"[^A-Za-z0-9]+", "-", code)
+    out = CHART_DIR / f"{safe_code}_{period}_{last['date'].strftime('%Y%m%d')}.png"
     fig.savefig(out, dpi=130, bbox_inches="tight")
     plt.close(fig)
     return out
@@ -1162,10 +1429,62 @@ def text_msg(text: str) -> dict:
     return {"type": "text", "text": text[:4900]}  # LINE 單則上限 5000 字
 
 
+def _display_name(sym: dict) -> str:
+    if sym["name"]:
+        return sym["name"]
+    if sym["market"] != "TW":
+        try:
+            return fetch_overseas_quote(sym)["name"]
+        except Exception:
+            return ""
+    return CODE_TO_NAME.get(sym["code"], "")
+
+
+def _quote_text(sym: dict) -> str:
+    if sym["market"] == "TW":
+        return format_quote(fetch_quote(sym["code"]))
+    return format_overseas_quote(fetch_overseas_quote(sym))
+
+
+def _do_action(action: str, sym: dict, cmd: dict) -> list:
+    code, name = sym["code"], sym["name"]
+    if action == "quote":
+        return [text_msg(_quote_text(sym))]
+    if action == "news":
+        qname = _display_name(sym)
+        return [text_msg(format_news(code, qname, fetch_news(code, qname)))]
+    if action == "institutional":
+        if sym["market"] != "TW":
+            return [text_msg(
+                f"🏦 {code} {name}（{MARKET_LABEL.get(sym['market'], '')}）法人\n"
+                "三大法人買賣超是台股證交所資料，海外股不適用，無法查詢。"
+                "海外可查股價、K 線、新聞與分析。")]
+        return [text_msg(format_institutional(code, name, fetch_institutional(code)))]
+    if action == "analysis":
+        return [text_msg(analyze(code, _display_name(sym), sym))]
+    if action == "chart":
+        dname = _display_name(sym)
+        path = make_chart(code, dname, cmd["period"], sym)
+        base = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+        caption = (f"🕯 {code} {dname}（{MARKET_LABEL.get(sym['market'], '')}）"
+                   f"{PERIOD_LABEL[cmd['period']]}線圖"
+                   "（紅漲綠跌，含 MA5/20/60 與成交量）\n資料來源：Yahoo Finance（可能延遲）")
+        if base:
+            url = f"{base}/chart/{path.name}"
+            return [text_msg(caption),
+                    {"type": "image", "originalContentUrl": url,
+                     "previewImageUrl": url}]
+        return [text_msg(caption + f"\n圖檔已產生：{path.name}\n"
+                         "（尚未設定 PUBLIC_BASE_URL，無法以圖片訊息傳送，請依 README 設定公開網址）")]
+    # full：報價 + 分析結論
+    return [text_msg(_quote_text(sym)),
+            text_msg(analyze(code, _display_name(sym), sym))]
+
+
 def handle_text(text: str) -> list:
     """回傳 LINE message dict list（最多 5 則）。"""
     cmd = parse_command(text)
-    action, code, name = cmd["action"], cmd["code"], cmd["name"]
+    action, code = cmd["action"], cmd["code"]
     if action == "help":
         return [text_msg(HELP_TEXT)]
     if action == "market":
@@ -1177,39 +1496,35 @@ def handle_text(text: str) -> list:
     if action == "unknown":
         return [text_msg("哈尼，我沒找到股票代號或名稱。\n"
                          "試試「2330」「台積電現在多少錢」「0050 週K」「2330 分析」"
+                         "「AAPL」「美股 NVDA」「日股 7203」「韓股 005930」「陸股 600519」"
                          "「盤中」「分析師」，或輸入「說明」。")]
+    sym = cmd["sym"]
     try:
-        if action == "quote":
-            return [text_msg(format_quote(fetch_quote(code)))]
-        if action == "news":
-            qname = name or CODE_TO_NAME.get(code, "")
-            return [text_msg(format_news(code, qname, fetch_news(code, qname)))]
-        if action == "institutional":
-            return [text_msg(format_institutional(code, name, fetch_institutional(code)))]
-        if action == "analysis":
-            return [text_msg(analyze(code, name))]
-        if action == "chart":
-            path = make_chart(code, name, cmd["period"])
-            base = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
-            caption = (f"🕯 {code} {name} {PERIOD_LABEL[cmd['period']]}線圖"
-                       "（紅漲綠跌，含 MA5/20/60 與成交量）\n資料來源：Yahoo Finance")
-            if base:
-                url = f"{base}/chart/{path.name}"
-                return [text_msg(caption),
-                        {"type": "image", "originalContentUrl": url,
-                         "previewImageUrl": url}]
-            return [text_msg(caption + f"\n圖檔已產生：{path.name}\n"
-                             "（尚未設定 PUBLIC_BASE_URL，無法以圖片訊息傳送，請依 README 設定公開網址）")]
-        # full：報價 + 分析結論
-        return [text_msg(format_quote(fetch_quote(code))),
-                text_msg(analyze(code, name))]
-    except Exception as exc:  # noqa: BLE001 - 誠實回報失敗，不捏造
-        return [text_msg(f"哈尼，查詢 {code} 時發生問題：{exc}\n"
-                         "可能是代號錯誤、資料來源暫時無法連線，或該資料待公布。請稍後再試。")]
+        return _do_action(action, sym, cmd)
+    except Exception as primary_exc:  # noqa: BLE001
+        # 純數字代號台股查無 -> 依序嘗試海外候選，並標明市場（消歧 fallback）
+        for fb in sym.get("fallbacks") or []:
+            try:
+                msgs = _do_action(action, fb, cmd)
+            except Exception:
+                continue
+            note = (f"（台股查無 {code}，以下為{MARKET_LABEL[fb['market']]}資料；"
+                    f"下次可直接說「{MARKET_LABEL[fb['market']]} {code}」）\n")
+            if msgs and msgs[0].get("type") == "text":
+                msgs[0] = text_msg(note + msgs[0]["text"])
+            return msgs
+        hint = ""
+        if sym.get("fallbacks"):
+            hint = ("\n純數字代號台股優先；要查海外請加前綴，"
+                    "例如「日股 7203」「韓股 005930」「陸股 600519」。")
+        return [text_msg(f"哈尼，查詢 {code} 時發生問題：{primary_exc}\n"
+                         "可能是代號錯誤、資料來源暫時無法連線，或該資料待公布。"
+                         f"請稍後再試。{hint}")]
 
 
-WELCOME = ("哈尼，歡迎使用台股查詢機器人 📈\n"
-           "直接丟代號給我，例如「2330」「0050 週K」「台積電 新聞」「2330 法人」「2330 分析」。\n"
+WELCOME = ("哈尼，歡迎使用股票查詢機器人 📈（台股＋美股/日股/韓股/陸股）\n"
+           "直接丟代號給我，例如「2330」「0050 週K」「台積電 新聞」「2330 法人」「2330 分析」，"
+           "海外如「AAPL」「美股 NVDA」「日股 7203」「韓股 005930」「陸股 600519」。\n"
            "想看市場短評就說「盤前」「盤中」「盤後」或「分析師」。\n"
            "輸入「說明」看完整功能。分析僅供參考，不構成投資建議。")
 
@@ -1304,18 +1619,24 @@ def serve():
 
 
 # ---------------------------------------------------------------- CLI demo
-def demo(code: str):
-    code = code.upper()
-    name = CODE_TO_NAME.get(code, "")
-    print(format_quote(fetch_quote(code)))
+def demo(query: str):
+    sym = parse_symbol(query)
+    if not sym:
+        print(f"無法解析：{query}")
+        return
+    code, name = sym["code"], _display_name(sym)
+    print(_quote_text(sym))
     print()
     print(format_news(code, name, fetch_news(code, name)))
     print()
-    print(format_institutional(code, name, fetch_institutional(code)))
+    if sym["market"] == "TW":
+        print(format_institutional(code, name, fetch_institutional(code)))
+    else:
+        print(f"🏦 {code} {name}：三大法人為台股資料，海外股不適用。")
     print()
-    print(analyze(code, name))
+    print(analyze(code, name, sym))
     for period in ("day", "week", "month", "year"):
-        path = make_chart(code, name, period)
+        path = make_chart(code, name, period, sym)
         print(f"chart {period}: {path} ({path.stat().st_size:,} bytes)")
 
 
@@ -1331,7 +1652,8 @@ if __name__ == "__main__":
     elif args and args[0] == "demo" and len(args) >= 2:
         demo(args[1])
     elif args and args[0] == "chart" and len(args) >= 3:
-        p = make_chart(args[1].upper(), CODE_TO_NAME.get(args[1].upper(), ""), args[2])
+        _sym_cli = parse_symbol(args[1])
+        p = make_chart(_sym_cli["code"], _display_name(_sym_cli), args[2], _sym_cli)
         print(p)
     elif args and args[0] == "ask" and len(args) >= 2:
         for msg in handle_text(" ".join(args[1:])):
