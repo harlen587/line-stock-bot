@@ -48,7 +48,7 @@ ALLOW_UNSIGNED_WEBHOOK = os.environ.get("ALLOW_UNSIGNED_WEBHOOK", "0") == "1"
 DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
 DEEPSEEK_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
 DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
-DEEPSEEK_TIMEOUT = int(os.environ.get("DEEPSEEK_TIMEOUT", "10"))
+DEEPSEEK_TIMEOUT = int(os.environ.get("DEEPSEEK_TIMEOUT", "15"))
 
 TAIPEI = timezone(timedelta(hours=8))
 UA = {"User-Agent": "Mozilla/5.0 (compatible; LineStockBot/1.0)"}
@@ -1130,7 +1130,7 @@ def _build_ai_context(sym: dict = None) -> str:
 
 
 def ask_deepseek(question: str, sym: dict = None) -> str:
-    api_key = os.environ.get("DEEPSEEK_API_KEY", DEEPSEEK_API_KEY).strip()
+    api_key = os.environ.get("DEEPSEEK_API_KEY", DEEPSEEK_API_KEY).strip().strip('"').strip("'")
     if not api_key:
         return "請先設定 DEEPSEEK_API_KEY 環境變數。"
     context = _build_ai_context(sym)
@@ -1155,6 +1155,7 @@ def ask_deepseek(question: str, sym: dict = None) -> str:
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
+            "User-Agent": UA["User-Agent"],
         },
     )
     try:
@@ -1163,7 +1164,14 @@ def ask_deepseek(question: str, sym: dict = None) -> str:
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")
         print(f"[error] DeepSeek HTTP {exc.code}: {detail[:300]}", file=sys.stderr)
-        return "AI 服務暫時異常，請稍後再試。"
+        err_map = {
+            401: "AI 金鑰無效(401)，請檢查 API Key。",
+            402: "AI 餘額不足(402)，請至 DeepSeek 儲值。",
+            403: "AI 拒絕存取(403)，請檢查金鑰或額度。",
+            404: "AI 網址或模型有誤(404)，請檢查設定。",
+            429: "AI 呼叫過於頻繁(429)，請稍後再試。",
+        }
+        return err_map.get(exc.code, f"AI 服務異常({exc.code})，請看伺服器紀錄。")
     except Exception as exc:  # noqa: BLE001
         print(f"[error] DeepSeek request failed: {exc!r}", file=sys.stderr)
         return "AI 連線失敗，請稍後再試。"
