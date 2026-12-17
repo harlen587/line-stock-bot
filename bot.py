@@ -45,6 +45,10 @@ MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", "1048576"))  # 1 MiB
 CHART_RETENTION_DAYS = int(os.environ.get("CHART_RETENTION_DAYS", "3"))
 INCLUDE_NEWS_URL = os.environ.get("INCLUDE_NEWS_URL", "0") == "1"
 ALLOW_UNSIGNED_WEBHOOK = os.environ.get("ALLOW_UNSIGNED_WEBHOOK", "0") == "1"
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
+DEEPSEEK_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
+DEEPSEEK_TIMEOUT = int(os.environ.get("DEEPSEEK_TIMEOUT", "15"))
 
 TAIPEI = timezone(timedelta(hours=8))
 UA = {"User-Agent": "Mozilla/5.0 (compatible; LineStockBot/1.0)"}
@@ -339,6 +343,11 @@ def parse_command(text: str) -> dict:
     low = t.lower()
     if low in ("help", "說明", "功能", "選單", "menu", "?", "？") or "怎麼用" in t:
         return {"action": "help", "code": None, "name": "", "period": None}
+    m_ai = re.match(r"^(?:問\s*[aA][iI]|[aA][iI]|問)\s+(.+)$", t)
+    if m_ai:
+        q = m_ai.group(1).strip()
+        return {"action": "ai", "code": None, "name": "", "period": None,
+                "query": q, "sym": parse_symbol(q)}
     compact = re.sub(r"\s+", "", t)
     m = re.fullmatch(r"(盤前|盤中|盤後)(短評|分析|報告)?", compact)
     if m:
@@ -375,12 +384,15 @@ def parse_command(text: str) -> dict:
         return {"action": "institutional", "code": code, "name": name, "period": None, "sym": sym}
     if any(k in t for k in ("分析", "結論", "怎麼看", "看法", "評估", "多空")):
         return {"action": "analysis", "code": code, "name": name, "period": None, "sym": sym}
+    if re.search(r"(?<![A-Za-z])[aA][iI](?![A-Za-z])", t):
+        return {"action": "ai", "code": code, "name": name, "period": None,
+                "query": t, "sym": sym}
     if any(k in t for k in ("多少錢", "股價", "報價", "現在", "即時", "價格", "多少", "幾元")):
         return {"action": "quote", "code": code, "name": name, "period": None, "sym": sym}
     return {"action": "full", "code": code, "name": name, "period": None, "sym": sym}
 
 
-HELP_TEXT = "查股價：2330/AAPL\nK線：2330 週K｜法人｜新聞｜分析\n大盤：盤前/盤中/盤後"
+HELP_TEXT = "股價：2330/AAPL｜K線：2330 週K\n法人｜新聞｜分析｜AI 問題｜盤後"
 WELCOME = "歡迎！輸入「2330」「AAPL」「2330 週K」或「盤後」即可查詢。"
 
 
@@ -1093,6 +1105,76 @@ def make_chart(code: str, name: str, period: str, sym: dict = None) -> Path:
         return out
 
 
+# ---------------------------------------------------------------- AI (DeepSeek)
+def _build_ai_context(sym: dict = None) -> str:
+    if not sym:
+        return ""
+    parts = [f"標的：{sym['code']} {sym.get('name', '')}（{MARKET_LABEL.get(sym['market'], '')}）"]
+    try:
+        m = analyze_metrics(sym["code"], sym.get("name", ""), sym)
+        rsi_txt = f"RSI={m['rsi']:.0f}" if m["rsi"] is not None else "RSI=無"
+        parts.append(
+            f"收盤={fmt_price(m['last'])}（{m['date']}）"
+            f"評分={m['score']:+.1f}({m['verdict']}) {rsi_txt} "
+            f"支撐={fmt_price(m['support'])} 壓力={fmt_price(m['resistance'])}")
+    except Exception:
+        pass
+    try:
+        items = fetch_news(sym["code"], sym.get("name", "") or CODE_TO_NAME.get(sym["code"], ""), 3)
+        if items:
+            titles = "；".join(it["title"] for it in items[:2])
+            parts.append(f"近期新聞：{titles}")
+    except Exception:
+        pass
+    return "\n".join(parts)
+
+
+def ask_deepseek(question: str, sym: dict = None) -> str:
+    api_key = os.environ.get("DEEPSEEK_API_KEY", DEEPSEEK_API_KEY).strip()
+    if not api_key:
+        return "請先設定 DEEPSEEK_API_KEY 環境變數。"
+    context = _build_ai_context(sym)
+    system_prompt = (
+        f"你是臺灣股市查詢助理，使用繁體中文（臺灣用語）。"
+        f"回答必須精簡在 {MAX_REPLY_CHARS} 字以內、純文字、不用 Markdown 或項目符號。"
+        f"只依據提供的資料回答，沒有的即時價格請明說不知道，勿編造數字；不提供買賣指令。"
+    )
+    user_content = f"背景資料：\n{context}\n\n問題：{question}" if context else question
+    payload = json.dumps({
+        "model": os.environ.get("DEEPSEEK_MODEL", DEEPSEEK_MODEL),
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        "temperature": 0.3,
+        "max_tokens": 120,
+    }).encode("utf-8")
+    url = f"{os.environ.get('DEEPSEEK_BASE_URL', DEEPSEEK_BASE_URL).rstrip('/')}/chat/completions"
+    req = urllib.request.Request(
+        url, data=payload, method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=DEEPSEEK_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        print(f"[error] DeepSeek HTTP {exc.code}: {detail[:300]}", file=sys.stderr)
+        return "AI 服務暫時異常，請稍後再試。"
+    except Exception as exc:  # noqa: BLE001
+        print(f"[error] DeepSeek request failed: {exc!r}", file=sys.stderr)
+        return "AI 連線失敗，請稍後再試。"
+    choices = data.get("choices") or []
+    if not choices:
+        return "AI 未回傳內容，請稍後再試。"
+    answer = ((choices[0].get("message") or {}).get("content") or "").strip()
+    answer = re.sub(r"\s+", " ", answer)
+    return clip_text(answer, MAX_REPLY_CHARS) if answer else "AI 未回傳內容。"
+
+
 # ---------------------------------------------------------------- message handling
 def _qr_item(label: str, text: str) -> dict:
     return {
@@ -1118,6 +1200,7 @@ def stock_quick_reply(sym: dict) -> dict:
     items.extend([
         _qr_item("新聞", f"{prefix} 新聞"),
         _qr_item("分析", f"{prefix} 分析"),
+        _qr_item("AI", f"{prefix} AI"),
     ])
     return {"items": items}
 
@@ -1203,6 +1286,9 @@ def _do_action(action: str, sym: dict, cmd: dict) -> list:
             return attach_quick_reply([text_msg("海外股無台股三大法人資料。")], qr)
         return attach_quick_reply(
             [text_msg(format_institutional(code, name, fetch_institutional(code)))], qr)
+    if action == "ai":
+        q = cmd.get("query") or f"{code} {name} 重點整理"
+        return attach_quick_reply([text_msg(ask_deepseek(q, sym))], qr)
     if action == "analysis":
         return attach_quick_reply([text_msg(analyze(code, _display_name(sym), sym))], qr)
     if action == "chart":
@@ -1237,7 +1323,12 @@ def handle_text(text: str) -> list:
         except Exception:
             return [text_msg("短評暫時無法產生，請稍後再試。",
                              quick_reply=general_quick_reply())]
+    if action == "ai":
+        return [text_msg(ask_deepseek(cmd.get("query", text), cmd.get("sym")),
+                         quick_reply=stock_quick_reply(cmd["sym"]) if cmd.get("sym") else general_quick_reply())]
     if action == "unknown":
+        if os.environ.get("DEEPSEEK_API_KEY", DEEPSEEK_API_KEY).strip():
+            return [text_msg(ask_deepseek(text), quick_reply=general_quick_reply())]
         return [text_msg("找不到代號，試「2330」「AAPL」「盤後」或「說明」。",
                          quick_reply=general_quick_reply())]
     sym = cmd["sym"]
