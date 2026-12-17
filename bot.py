@@ -46,7 +46,7 @@ CHART_RETENTION_DAYS = int(os.environ.get("CHART_RETENTION_DAYS", "3"))
 INCLUDE_NEWS_URL = os.environ.get("INCLUDE_NEWS_URL", "0") == "1"
 ALLOW_UNSIGNED_WEBHOOK = os.environ.get("ALLOW_UNSIGNED_WEBHOOK", "0") == "1"
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_TIMEOUT = int(os.environ.get("GEMINI_TIMEOUT", "15"))
 
 TAIPEI = timezone(timedelta(hours=8))
@@ -1132,7 +1132,7 @@ def ask_gemini(question: str, sym: dict = None) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY).strip().strip('"').strip("'")
     if not api_key:
         return "請先設定 GEMINI_API_KEY 環境變數。"
-    model = os.environ.get("GEMINI_MODEL", GEMINI_MODEL).strip() or "gemini-2.5-flash"
+    model = os.environ.get("GEMINI_MODEL", GEMINI_MODEL).strip() or "gemini-3.5-flash-lite"
     context = _build_ai_context(sym)
     system_prompt = (
         f"你是臺灣股市查詢助理，使用繁體中文（臺灣用語）。"
