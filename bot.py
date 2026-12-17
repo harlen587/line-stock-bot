@@ -45,10 +45,9 @@ MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", "1048576"))  # 1 MiB
 CHART_RETENTION_DAYS = int(os.environ.get("CHART_RETENTION_DAYS", "3"))
 INCLUDE_NEWS_URL = os.environ.get("INCLUDE_NEWS_URL", "0") == "1"
 ALLOW_UNSIGNED_WEBHOOK = os.environ.get("ALLOW_UNSIGNED_WEBHOOK", "0") == "1"
-DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
-DEEPSEEK_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
-DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
-DEEPSEEK_TIMEOUT = int(os.environ.get("DEEPSEEK_TIMEOUT", "15"))
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_TIMEOUT = int(os.environ.get("GEMINI_TIMEOUT", "15"))
 
 TAIPEI = timezone(timedelta(hours=8))
 UA = {"User-Agent": "Mozilla/5.0 (compatible; LineStockBot/1.0)"}
@@ -1105,7 +1104,7 @@ def make_chart(code: str, name: str, period: str, sym: dict = None) -> Path:
         return out
 
 
-# ---------------------------------------------------------------- AI (DeepSeek)
+# ---------------------------------------------------------------- AI (Gemini)
 def _build_ai_context(sym: dict = None) -> str:
     if not sym:
         return ""
@@ -1129,10 +1128,11 @@ def _build_ai_context(sym: dict = None) -> str:
     return "\n".join(parts)
 
 
-def ask_deepseek(question: str, sym: dict = None) -> str:
-    api_key = os.environ.get("DEEPSEEK_API_KEY", DEEPSEEK_API_KEY).strip().strip('"').strip("'")
+def ask_gemini(question: str, sym: dict = None) -> str:
+    api_key = os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY).strip().strip('"').strip("'")
     if not api_key:
-        return "請先設定 DEEPSEEK_API_KEY 環境變數。"
+        return "請先設定 GEMINI_API_KEY 環境變數。"
+    model = os.environ.get("GEMINI_MODEL", GEMINI_MODEL).strip() or "gemini-2.5-flash"
     context = _build_ai_context(sym)
     system_prompt = (
         f"你是臺灣股市查詢助理，使用繁體中文（臺灣用語）。"
@@ -1141,44 +1141,42 @@ def ask_deepseek(question: str, sym: dict = None) -> str:
     )
     user_content = f"背景資料：\n{context}\n\n問題：{question}" if context else question
     payload = json.dumps({
-        "model": os.environ.get("DEEPSEEK_MODEL", DEEPSEEK_MODEL),
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.3,
-        "max_tokens": 120,
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_content}]}],
+        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 200},
     }).encode("utf-8")
-    url = f"{os.environ.get('DEEPSEEK_BASE_URL', DEEPSEEK_BASE_URL).rstrip('/')}/chat/completions"
+    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{urllib.parse.quote(model)}:generateContent")
     req = urllib.request.Request(
         url, data=payload, method="POST",
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
+            "x-goog-api-key": api_key,
             "User-Agent": UA["User-Agent"],
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=DEEPSEEK_TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=GEMINI_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")
-        print(f"[error] DeepSeek HTTP {exc.code}: {detail[:300]}", file=sys.stderr)
+        print(f"[error] Gemini HTTP {exc.code}: {detail[:300]}", file=sys.stderr)
         err_map = {
-            401: "AI 金鑰無效(401)，請檢查 API Key。",
-            402: "AI 餘額不足(402)，請至 DeepSeek 儲值。",
-            403: "AI 拒絕存取(403)，請檢查金鑰或額度。",
-            404: "AI 網址或模型有誤(404)，請檢查設定。",
-            429: "AI 呼叫過於頻繁(429)，請稍後再試。",
+            400: "AI 請求或金鑰格式有誤(400)，請檢查設定。",
+            401: "AI 金鑰無效(401)，請檢查 GEMINI_API_KEY。",
+            403: "AI 金鑰無權限(403)，請檢查 GEMINI_API_KEY。",
+            404: "AI 模型不存在(404)，請檢查 GEMINI_MODEL。",
+            429: "AI 額度或頻率已滿(429)，請稍後再試。",
         }
         return err_map.get(exc.code, f"AI 服務異常({exc.code})，請看伺服器紀錄。")
     except Exception as exc:  # noqa: BLE001
-        print(f"[error] DeepSeek request failed: {exc!r}", file=sys.stderr)
+        print(f"[error] Gemini request failed: {exc!r}", file=sys.stderr)
         return "AI 連線失敗，請稍後再試。"
-    choices = data.get("choices") or []
-    if not choices:
+    candidates = data.get("candidates") or []
+    if not candidates:
         return "AI 未回傳內容，請稍後再試。"
-    answer = ((choices[0].get("message") or {}).get("content") or "").strip()
+    parts = ((candidates[0].get("content") or {}).get("parts")) or []
+    answer = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
     answer = re.sub(r"\s+", " ", answer)
     return clip_text(answer, MAX_REPLY_CHARS) if answer else "AI 未回傳內容。"
 
@@ -1296,7 +1294,7 @@ def _do_action(action: str, sym: dict, cmd: dict) -> list:
             [text_msg(format_institutional(code, name, fetch_institutional(code)))], qr)
     if action == "ai":
         q = cmd.get("query") or f"{code} {name} 重點整理"
-        return attach_quick_reply([text_msg(ask_deepseek(q, sym))], qr)
+        return attach_quick_reply([text_msg(ask_gemini(q, sym))], qr)
     if action == "analysis":
         return attach_quick_reply([text_msg(analyze(code, _display_name(sym), sym))], qr)
     if action == "chart":
@@ -1332,11 +1330,11 @@ def handle_text(text: str) -> list:
             return [text_msg("短評暫時無法產生，請稍後再試。",
                              quick_reply=general_quick_reply())]
     if action == "ai":
-        return [text_msg(ask_deepseek(cmd.get("query", text), cmd.get("sym")),
+        return [text_msg(ask_gemini(cmd.get("query", text), cmd.get("sym")),
                          quick_reply=stock_quick_reply(cmd["sym"]) if cmd.get("sym") else general_quick_reply())]
     if action == "unknown":
-        if os.environ.get("DEEPSEEK_API_KEY", DEEPSEEK_API_KEY).strip():
-            return [text_msg(ask_deepseek(text), quick_reply=general_quick_reply())]
+        if os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY).strip():
+            return [text_msg(ask_gemini(text), quick_reply=general_quick_reply())]
         return [text_msg("找不到代號，試「2330」「AAPL」「盤後」或「說明」。",
                          quick_reply=general_quick_reply())]
     sym = cmd["sym"]
