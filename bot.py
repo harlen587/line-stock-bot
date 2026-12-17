@@ -27,6 +27,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -175,10 +176,11 @@ _IGNORED_EN_WORDS = {
 
 def extract_code(text: str):
     """從句子裡找台股代號或已知名稱；回傳 (code, name) 或 (None, None)。"""
+    cleaned = re.sub(r"(?<=\d)[kK](?=線|$|\s)", " K", text)
     for name in sorted(NAME_TO_CODE, key=len, reverse=True):
-        if name in text:
+        if name in cleaned:
             return NAME_TO_CODE[name], CODE_TO_NAME[NAME_TO_CODE[name]]
-    m = _CODE_RE.search(text)
+    m = _CODE_RE.search(cleaned)
     if m:
         code = m.group(1).upper()
         return code, CODE_TO_NAME.get(code, "")
@@ -1023,25 +1025,26 @@ def market_brief(session: str = "auto", now: datetime = None) -> str:
 def make_chart(code: str, name: str, period: str, sym: dict = None) -> Path:
     sym = sym or _sym("TW", code, [f"{code}.TW", f"{code}.TWO"], name)
     rows = resample(fetch_history_symbol(sym, PERIOD_RANGE[period]), period)
+    if not rows:
+        raise RuntimeError(f"查無 {code} {PERIOD_LABEL.get(period, '')}資料")
     closes = [r["close"] for r in rows]
 
     with _chart_lock:
         import matplotlib
-        matplotlib.use("Agg")
         import matplotlib.font_manager as fm
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib.figure import Figure
         from matplotlib.patches import Rectangle
 
-        available = {f.name for f in fm.fontManager.ttflist}
-        font_family = None
-        for candidate in ("Noto Sans CJK TC", "Noto Sans TC", "Microsoft JhengHei",
-                          "Noto Sans CJK JP", "Noto Sans CJK SC"):
-            if candidate in available:
-                font_family = candidate
-                break
-        if font_family:
-            matplotlib.rcParams["font.family"] = font_family
+        try:
+            available = {f.name for f in fm.fontManager.ttflist}
+            for candidate in ("Noto Sans CJK TC", "Noto Sans TC", "Microsoft JhengHei",
+                              "Noto Sans CJK JP", "Noto Sans CJK SC"):
+                if candidate in available:
+                    matplotlib.rcParams["font.family"] = candidate
+                    break
+        except Exception:
+            pass
         matplotlib.rcParams["axes.unicode_minus"] = False
 
         fig = Figure(figsize=(10, 6))
@@ -1057,12 +1060,15 @@ def make_chart(code: str, name: str, period: str, sym: dict = None) -> Path:
                                    facecolor=color, edgecolor=color))
             axv.bar(i, r["volume"] / 1000 if sym["market"] == "TW" else r["volume"],
                     color=color, width=0.7)
+        has_legend = False
         for n, style in ((5, "-"), (20, "-"), (60, "--")):
             if len(closes) >= n:
                 ma = [None] * (n - 1) + [
                     sum(closes[i - n + 1:i + 1]) / n for i in range(n - 1, len(closes))]
                 ax.plot(range(len(rows)), ma, linewidth=1, linestyle=style, label=f"MA{n}")
-        ax.legend(loc="upper left", fontsize=8, framealpha=0.8)
+                has_legend = True
+        if has_legend:
+            ax.legend(loc="upper left", fontsize=8, framealpha=0.8)
         ax.grid(alpha=0.25)
         axv.grid(alpha=0.25)
         axv.set_ylabel("量（張）" if sym["market"] == "TW" else "量（股）", fontsize=9)
@@ -1081,7 +1087,9 @@ def make_chart(code: str, name: str, period: str, sym: dict = None) -> Path:
         _cleanup_old_charts()
         safe_code = re.sub(r"[^A-Za-z0-9]+", "-", code)
         out = CHART_DIR / f"{safe_code}_{period}_{last['date'].strftime('%Y%m%d')}.png"
-        fig.savefig(out, dpi=130, bbox_inches="tight")
+        tmp = out.with_name(f".{out.stem}.{threading.get_ident()}.tmp.png")
+        fig.savefig(tmp, dpi=130, bbox_inches="tight")
+        os.replace(tmp, out)
         return out
 
 
@@ -1204,13 +1212,16 @@ def _do_action(action: str, sym: dict, cmd: dict) -> list:
         last_date = path.stem.split("_")[-1]
         mmdd = f"{last_date[4:6]}/{last_date[6:8]}" if len(last_date) == 8 else ""
         caption = f"{code} {PERIOD_LABEL[cmd['period']]}｜{mmdd} Yahoo"
-        if base:
+        if base.startswith("https://"):
             url = f"{base}/chart/{path.name}"
             return attach_quick_reply([
                 text_msg(caption),
                 {"type": "image", "originalContentUrl": url, "previewImageUrl": url},
             ], qr)
-        return attach_quick_reply([text_msg(f"{caption}\n圖已產生，請設定 PUBLIC_BASE_URL。")], qr)
+        if base:
+            print(f"[warn] PUBLIC_BASE_URL 必須為 https:// 才能傳圖片：{base}", file=sys.stderr)
+            return attach_quick_reply([text_msg(f"{caption}\n圖片網址須為 HTTPS。")], qr)
+        return attach_quick_reply([text_msg(f"{caption}\n請設定 PUBLIC_BASE_URL。")], qr)
     return attach_quick_reply([text_msg(_full_text(sym))], qr)
 
 
@@ -1232,7 +1243,8 @@ def handle_text(text: str) -> list:
     sym = cmd["sym"]
     try:
         return _do_action(action, sym, cmd)
-    except Exception:
+    except Exception as primary_exc:  # noqa: BLE001
+        print(f"[warn] {action} {code} failed: {primary_exc!r}", file=sys.stderr)
         for fb in sym.get("fallbacks") or []:
             try:
                 msgs = _do_action(action, fb, cmd)
@@ -1269,8 +1281,12 @@ def line_reply(reply_token: str, messages: list) -> None:
         "https://api.line.me/v2/bot/message/reply", data=payload, method="POST",
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {token}"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        raise RuntimeError(f"LINE reply HTTP {exc.code}: {detail}") from exc
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1284,19 +1300,38 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self):
-        if self.path == "/health":
-            self._send(200, json.dumps({"ok": True,
-                                        "time": now_taipei().isoformat()}).encode())
-        elif self.path.startswith("/chart/"):
-            name = Path(urllib.parse.unquote(self.path[7:])).name
+    def _handle_get(self, send_body: bool = True):
+        req_path = urllib.parse.urlsplit(self.path).path
+        if req_path == "/health":
+            body = json.dumps({"ok": True, "time": now_taipei().isoformat()}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if send_body:
+                self.wfile.write(body)
+        elif req_path.startswith("/chart/"):
+            name = Path(urllib.parse.unquote(req_path[7:])).name
             file = CHART_DIR / name
             if file.is_file() and name.endswith(".png"):
-                self._send(200, file.read_bytes(), "image/png")
+                body = file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "public, max-age=300")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(body)
             else:
                 self._send(404, b'{"error":"not found"}')
         else:
             self._send(404, b'{"error":"not found"}')
+
+    def do_GET(self):
+        self._handle_get(send_body=True)
+
+    def do_HEAD(self):
+        self._handle_get(send_body=False)
 
     def do_POST(self):
         if self.path != "/webhook":
