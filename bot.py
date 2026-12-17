@@ -34,6 +34,7 @@ LINE 金融分析師機器人（Gemini API 驅動）
 from __future__ import annotations
 
 import base64
+import contextvars
 import hashlib
 import hmac
 import json
@@ -152,6 +153,8 @@ MACRO_SPECS = [
 ]
 
 _cache_lock = threading.Lock()
+_no_ai_var = contextvars.ContextVar("no_ai", default=False)
+_NO_AI_PREFIX_RE = re.compile(r"^(?:純資料|純數據|不用\s*[aA][iI]|無\s*[aA][iI]|no\s*ai)[：:\s]+(.+)$", re.IGNORECASE)
 _chart_lock = threading.Lock()
 _history_cache: dict = {}
 _market_cache: dict = {}
@@ -437,7 +440,8 @@ HELP_TEXT = (
     "盤勢：盤前｜盤中｜盤後｜大盤\n"
     "總體：法人｜美股｜世界局勢｜總經｜個經\n"
     "個股：2330｜AAPL｜2330 週K｜2330 法人｜2330 新聞\n"
-    "自由問：直接打問題，或輸入「銳評 問題」"
+    "自由問：直接打問題，或「銳評 問題」\n"
+    "不用AI：加前綴「純資料 / 不用AI / noai」"
 )
 WELCOME = (
     "歡迎！我是你的 AI 金融分析師。\n"
@@ -891,6 +895,8 @@ def analyze_metrics(code: str, name: str, sym: dict = None) -> dict:
 
 # ---------------------------------------------------------------- Gemini Analyst AI
 def call_gemini(topic: str, question: str, context: str = "", fallback: str = "") -> str:
+    if _no_ai_var.get():
+        return fallback or "已略過 AI；此主題目前無純資料摘要。"
     api_key = os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY).strip().strip('"').strip("'")
     if not api_key:
         return fallback or "請先設定 GEMINI_API_KEY 環境變數。"
@@ -1340,6 +1346,20 @@ def _do_stock_action(action: str, sym: dict, cmd: dict) -> list:
 
 
 def handle_text(text: str) -> list:
+    raw_text = (text or "").strip()
+    no_ai = False
+    m_noai = _NO_AI_PREFIX_RE.match(raw_text)
+    if m_noai:
+        no_ai = True
+        raw_text = m_noai.group(1).strip()
+    token = _no_ai_var.set(no_ai)
+    try:
+        return _handle_text_inner(raw_text, no_ai)
+    finally:
+        _no_ai_var.reset(token)
+
+
+def _handle_text_inner(text: str, no_ai: bool = False) -> list:
     cmd = parse_command(text)
     action = cmd["action"]
     gqr = general_quick_reply()
@@ -1363,7 +1383,7 @@ def handle_text(text: str) -> list:
             return attach_quick_reply([text_msg(analyst_stock(sym, cmd.get("query", text)))], stock_quick_reply(sym))
         return [text_msg(call_gemini("金融分析師自由問答", cmd.get("query", text)), quick_reply=gqr)]
     if action == "ai_or_unknown":
-        if os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY).strip():
+        if not no_ai and os.environ.get("GEMINI_API_KEY", GEMINI_API_KEY).strip():
             return [text_msg(call_gemini("金融分析師自由問答", text), quick_reply=gqr)]
         return [text_msg(HELP_TEXT, quick_reply=gqr)]
 
